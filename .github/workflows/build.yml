@@ -55,32 +55,115 @@ jobs:
         uses: actions/checkout@main
 
       - name: Install deps
-        run: |
-          brew install arm-none-eabi-binutils
-          brew install arm-none-eabi-gcc
+        run: brew install arm-none-eabi-binutils
 
-      - name: Compile
+      - name: Build arm64
         run: sh build.sh
+
+      - name: Save arm64 binaries
+        shell: bash
+        run: |
+          cp agbcc agbcc_arm64
+          cp old_agbcc old_agbcc_arm64
+          cp agbcc_arm agbcc_arm_arm64
+          cp libgcc.a libgcc_arm64.a
+          cp libc.a libc_arm64.a
+
+      - name: Prepare x86_64 build
+        shell: bash
+        run: |
+          # Apply x86_64 patches
+          cd gcc_arm
+          patch -p1 < ../gcc_arm_x86_64.patch
+          # Use modern config.sub/config.guess for x86_64-apple-darwin support
+          curl -s https://raw.githubusercontent.com/gcc-mirror/gcc/master/config.sub -o ../config.sub
+          curl -s https://raw.githubusercontent.com/gcc-mirror/gcc/master/config.guess -o ../config.guess
+          chmod +x ../config.sub ../config.guess
+          cd ..
+          # x86_64 host config is already committed at config/x86_64/xm-x86_64.h
+
+      - name: Build x86_64
+        shell: bash
+        run: |
+          make -C gcc clean
+          make -C gcc old -j1 "CC=clang -arch x86_64"
+          mv gcc/old_agbcc old_agbcc_x86_64
+
+          make -C gcc clean
+          make -C gcc -j1 "CC=clang -arch x86_64"
+          mv gcc/agbcc agbcc_x86_64
+
+          cd gcc_arm
+          rm -f config.status config.cache
+          CC="clang -arch x86_64" ./configure --build=x86_64-apple-darwin --host=x86_64-apple-darwin --target=arm-elf
+          make cc1
+          mv cc1 ../agbcc_arm_x86_64
+          cd ..
+
+          cp old_agbcc_x86_64 old_agbcc
+          make -C libgcc clean
+          make -C libgcc "CC=clang -arch x86_64"
+          mv libgcc/libgcc.a libgcc_x86_64.a
+
+          make -C libc clean
+          make -C libc "CC=clang -arch x86_64"
+          mv libc/libc.a libc_x86_64.a
+
+      - name: Create universal binaries
+        shell: bash
+        run: |
+          lipo -create agbcc_arm64 agbcc_x86_64 -output agbcc
+          lipo -create old_agbcc_arm64 old_agbcc_x86_64 -output old_agbcc
+          lipo -create agbcc_arm_arm64 agbcc_arm_x86_64 -output agbcc_arm
+          # Use arm64 libraries (they are architecture-independent)
+          cp libgcc_arm64.a libgcc.a
+          cp libc_arm64.a libc.a
+
+      # No point in running the following steps if we are not deploying
+      # See https://github.com/actions/runner/issues/1395 for why fromJSON() is needed
+      - name: Install to temp dir
+        if: fromJSON(env.IS_DEPLOY)
+        shell: bash
+        run: |
+          mkdir TEMPDIR
+          sh install.sh TEMPDIR
+
+      - name: Create release archive
+        if: fromJSON(env.IS_DEPLOY)
+        shell: bash
+        run: tar -C TEMPDIR/tools/agbcc -czf agbcc-macos.tar.gz bin include lib
+
+      - name: Upload archive
+        uses: actions/upload-artifact@main
+        if: fromJSON(env.IS_DEPLOY)
+        with:
+          name: agbcc-macos.tar.gz
+          path: agbcc-macos.tar.gz
 
   deploy:
     runs-on: ubuntu-latest
-    needs: build-linux
+    needs: [build-linux, build-macos]
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
     permissions:
       contents: write
     steps:
 
-      - name: Download archive
+      - name: Download Linux archive
         uses: actions/download-artifact@main
         with:
           name: agbcc.tar.gz
+
+      - name: Download macOS archive
+        uses: actions/download-artifact@main
+        with:
+          name: agbcc-macos.tar.gz
 
       - name: Update release
         uses: ncipollo/release-action@v1
         with:
           allowUpdates: true
           artifactErrorsFailBuild: true
-          artifacts: agbcc.tar.gz
+          artifacts: agbcc.tar.gz, agbcc-macos.tar.gz
           commit: ${{ github.sha }}
           makeLatest: true
           tag: release
