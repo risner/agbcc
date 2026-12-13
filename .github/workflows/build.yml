@@ -57,67 +57,59 @@ jobs:
       - name: Install deps
         run: brew install arm-none-eabi-binutils
 
-      - name: Build arm64
-        run: sh build.sh
+      # The x86_64 half of the universal binaries is built under Rosetta 2
+      - name: Install Rosetta 2
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
 
-      - name: Save arm64 binaries
+      # build.sh cleans gcc, libgcc and libc but not gcc_arm, so gcc_arm is cleaned before the second build
+      - name: Compile x86_64
         shell: bash
         run: |
-          cp agbcc agbcc_arm64
-          cp old_agbcc old_agbcc_arm64
-          cp agbcc_arm agbcc_arm_arm64
-          cp libgcc.a libgcc_arm64.a
-          cp libc.a libc_arm64.a
+          arch -x86_64 /bin/sh build.sh
+          mv agbcc agbcc_x86_64
+          mv old_agbcc old_agbcc_x86_64
+          mv agbcc_arm agbcc_arm_x86_64
+          make -C gcc_arm clean
 
-      - name: Prepare x86_64 build
+      - name: Compile arm64
         shell: bash
         run: |
-          # Apply x86_64 patches
-          cd gcc_arm
-          patch -p1 < ../gcc_arm_x86_64.patch
-          # Use modern config.sub/config.guess for x86_64-apple-darwin support
-          curl -s https://raw.githubusercontent.com/gcc-mirror/gcc/master/config.sub -o ../config.sub
-          curl -s https://raw.githubusercontent.com/gcc-mirror/gcc/master/config.guess -o ../config.guess
-          chmod +x ../config.sub ../config.guess
-          cd ..
-          # x86_64 host config is already committed at config/x86_64/xm-x86_64.h
+          sh build.sh
+          mv agbcc agbcc_arm64
+          mv old_agbcc old_agbcc_arm64
+          mv agbcc_arm agbcc_arm_arm64
 
-      - name: Build x86_64
-        shell: bash
-        run: |
-          make -C gcc clean
-          make -C gcc old -j1 "CC=clang -arch x86_64"
-          mv gcc/old_agbcc old_agbcc_x86_64
-
-          make -C gcc clean
-          make -C gcc -j1 "CC=clang -arch x86_64"
-          mv gcc/agbcc agbcc_x86_64
-
-          cd gcc_arm
-          rm -f config.status config.cache
-          CC="clang -arch x86_64" ./configure --build=x86_64-apple-darwin --host=x86_64-apple-darwin --target=arm-elf
-          make cc1
-          mv cc1 ../agbcc_arm_x86_64
-          cd ..
-
-          cp old_agbcc_x86_64 old_agbcc
-          make -C libgcc clean
-          make -C libgcc "CC=clang -arch x86_64"
-          mv libgcc/libgcc.a libgcc_x86_64.a
-
-          make -C libc clean
-          make -C libc "CC=clang -arch x86_64"
-          mv libc/libc.a libc_x86_64.a
-
+      # libgcc.a and libc.a are ARM code, so the copies from the arm64 build serve both
       - name: Create universal binaries
         shell: bash
         run: |
           lipo -create agbcc_arm64 agbcc_x86_64 -output agbcc
           lipo -create old_agbcc_arm64 old_agbcc_x86_64 -output old_agbcc
           lipo -create agbcc_arm_arm64 agbcc_arm_x86_64 -output agbcc_arm
-          # Use arm64 libraries (they are architecture-independent)
-          cp libgcc_arm64.a libgcc.a
-          cp libc_arm64.a libc.a
+          lipo agbcc -verify_arch arm64 x86_64
+          lipo old_agbcc -verify_arch arm64 x86_64
+          lipo agbcc_arm -verify_arch arm64 x86_64
+
+      # Both halves must give the same code, or a game's build would depend on which Mac runs it
+      - name: Check both halves give the same code
+        shell: bash
+        run: |
+          mkdir check
+          cc -E -undef -nostdinc -I ginclude -o check/fp-bit.i libgcc/fp-bit.c
+          cc -E -undef -nostdinc -I ginclude -DL_floatdidf -o check/floatdidf.i libgcc/libgcc2.c
+          cc -E -undef -nostdinc -I ginclude -DL_fixunsdfdi -o check/fixunsdfdi.i libgcc/libgcc2.c
+          for c in agbcc old_agbcc agbcc_arm; do
+            # agbcc_arm prints its timings unless told -quiet; the other two are quiet and refuse the option
+            q=
+            if [ $c = agbcc_arm ]; then q=-quiet; fi
+            for i in fp-bit floatdidf fixunsdfdi; do
+              arch -arm64 ./$c $q -O2 check/$i.i -o check/$c-$i-arm64.s
+              arch -x86_64 ./$c $q -O2 check/$i.i -o check/$c-$i-x86_64.s
+              arm-none-eabi-as -mcpu=arm7tdmi -o check/$c-$i-arm64.o check/$c-$i-arm64.s
+              arm-none-eabi-as -mcpu=arm7tdmi -o check/$c-$i-x86_64.o check/$c-$i-x86_64.s
+              cmp check/$c-$i-arm64.o check/$c-$i-x86_64.o
+            done
+          done
 
       # No point in running the following steps if we are not deploying
       # See https://github.com/actions/runner/issues/1395 for why fromJSON() is needed
