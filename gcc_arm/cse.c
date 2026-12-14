@@ -5715,10 +5715,15 @@ fold_rtx (x, insn)
 	     the resulting constant is non-negative; if const_arg1 were
 	     the smallest negative number this would overflow: depending
 	     on the mode, this would either just be the same value (and
-	     hence not save anything) or be incorrect.  */
+	     hence not save anything) or be incorrect.  Compare with the
+	     smallest negative number rather than test the negated value:
+	     that negation overflows, which C leaves undefined, so a
+	     compiler built by GCC took the test as always true and one
+	     built by clang did not, and the two gave different code.  */
 	  if (const_arg1 != 0 && GET_CODE (const_arg1) == CONST_INT
 	      && INTVAL (const_arg1) < 0
-	      && - INTVAL (const_arg1) >= 0
+	      && (INTVAL (const_arg1)
+		  != (HOST_WIDE_INT) (1U << (HOST_BITS_PER_WIDE_INT - 1)))
 	      && GET_CODE (folded_arg1) == REG)
 	    {
 	      rtx new_const = GEN_INT (- INTVAL (const_arg1));
